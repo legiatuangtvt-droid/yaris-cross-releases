@@ -56,6 +56,14 @@ function currentPrices() {
 
 const table = JSON.parse(await readFile(FILE, 'utf8'));
 const last = table.periods[0];
+
+// KIEM_TRA=1: chỉ đọc bảng giá đang niêm yết và so với kỳ gần nhất, không ghi gì.
+if (process.env.KIEM_TRA) {
+  const { prices } = currentPrices();
+  console.log(`Đang niêm yết: ${JSON.stringify(prices)}`);
+  console.log(`Kỳ ${last.from}:  ${JSON.stringify(last.prices)}`);
+  process.exit(0);
+}
 const latest = await latestAdjustment();
 const now = Date.now();
 

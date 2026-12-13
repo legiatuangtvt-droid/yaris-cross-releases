@@ -5,6 +5,11 @@ on:
     # 15:40 và 22:40 giờ Việt Nam: sau giờ điều chỉnh thường lệ (15:00) và các đợt 22:00.
     - cron: '40 8,15 * * *'
   workflow_dispatch:
+    inputs:
+      kiem_tra:
+        description: 'Chỉ đọc thử bảng giá, không ghi'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,6 +26,8 @@ jobs:
         with:
           node-version: 22
       - run: node gia-xang/cap-nhat.mjs
+        env:
+          KIEM_TRA: ${{ inputs.kiem_tra && '1' || '' }}
       - name: Lưu nếu có kỳ giá mới
         run: |
           git diff --quiet && exit 0
