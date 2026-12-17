@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Cắt dữ liệu biển báo và camera của Việt Nam từ OpenStreetMap cho app My Car.
+
+Dùng: python3 bien-bao/cat-du-lieu.py vietnam-latest.osm.pbf bien-bao.json.gz
+Cần osmium-tool. Chỉ dùng thư viện chuẩn của Python.
+
+Lấy: camera bắn tốc độ (highway=speed_camera, quan hệ enforcement), camera giám sát
+giao thông (man_made=surveillance + surveillance:zone=traffic), biển báo trên nút
+(traffic_sign theo QCVN 41:2019, vd. VN:P.127[60]), đường có maxspeed hoặc cấm vượt,
+luật cấm quay đầu ở nút giao. Không suy đoán giới hạn theo loại đường.
+
+Dữ liệu © những người đóng góp OpenStreetMap, giấy phép ODbL.
+"""
+
+import gzip
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+# Mã loại, phải khớp lib/core/navigation/road_features.dart (_kinds).
+SPEED_CAM, RED_CAM, TRAFFIC_CAM = 'sc', 'rc', 'tc'
+MAX_SIGN, NO_OVERTAKE, NO_UTURN, NO_LEFT, NO_RIGHT, NO_ENTRY = 'ms', 'no', 'nu', 'nl', 'nr', 'ne'
+
+FILTERS = [
+    'n/highway=speed_camera',
+    'n/man_made=surveillance',
+    'n/traffic_sign',
+    'r/type=enforcement',
+    'w/highway',
+    'r/restriction,restriction:motorcar=no_u_turn',
+]
+WAY_KEYS = ('maxspeed', 'maxspeed:motorcar', 'maxspeed:forward', 'maxspeed:backward',
+            'overtaking', 'overtaking:motorcar')
+TILE = 0.5
+ROADS = re.compile(r'^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|'
+                   r'living_street|service|road)(_link)?$')
+
+
+def unescape(s):
+    """OPL mã hóa ký tự đặc biệt thành %hex%."""
+    return re.sub(r'%([0-9a-fA-F]+)%', lambda m: chr(int(m.group(1), 16)), s)
+
+
+def tags_of(field):
+    out = {}
+    if not field:
+        return out
+    for pair in field.split(','):
+        if '=' in pair:
+            k, v = pair.split('=', 1)
+            out[unescape(k)] = unescape(v)
+    return out
+
+
+def kmh(value):
+    m = re.fullmatch(r'\s*(\d{2,3})\s*(km/h)?\s*', value or '')
+    return int(m.group(1)) if m else None
+
+
+def direction(tags):
+    d = (tags.get('direction') or tags.get('camera:direction') or '').strip()
+    try:
+        return round(float(d)) % 360
+    except ValueError:
+        return {'N': 0, 'NE': 45, 'E': 90, 'SE': 135, 'S': 180, 'SW': 225,
+                'W': 270, 'NW': 315}.get(d.upper())
+
+
+def sign_kinds(value, tags):
+    out = []
+    for part in re.split('[;,]', value):
+        v = part.upper()
+        n = re.search(r'\[(\d{2,3})\]', part)
+        speed = int(n.group(1)) if n else kmh(tags.get('maxspeed'))
+        if 'P.127' in v or 'MAXSPEED' in v:
+            if speed:
+                out.append((MAX_SIGN, speed))
+        elif 'P.125' in v or 'OVERTAKING' in v:
+            out.append((NO_OVERTAKE, None))
+        elif 'P.124A' in v or 'P.124C' in v or 'U_TURN' in v:
+            out.append((NO_UTURN, None))
+        elif 'P.123A' in v:
+            out.append((NO_LEFT, None))
+        elif 'P.123B' in v:
+            out.append((NO_RIGHT, None))
+        elif 'P.102' in v:
+            out.append((NO_ENTRY, None))
+    return out
+
+
+def parse_line(line):
+    fields = {}
+    parts = line.rstrip('\n').split(' ')
+    for p in parts[1:]:
+        if p:
+            fields[p[0]] = p[1:]
+    return parts[0][0], int(parts[0][1:]), fields
+
+
+def r5(x):
+    return round(float(x), 5)
+
+
+def main(pbf, out_path):
+    with tempfile.TemporaryDirectory() as tmp:
+        filtered = os.path.join(tmp, 'f.osm.pbf')
+        located = os.path.join(tmp, 'l.osm.pbf')
+        subprocess.run(['osmium', 'tags-filter', pbf, *FILTERS, '-o', filtered, '-O'], check=True)
+        subprocess.run(['osmium', 'add-locations-to-ways', filtered, '-o', located, '-O',
+                        '--keep-untagged-nodes'], check=True)
+        opl = subprocess.Popen(['osmium', 'cat', located, '-f', 'opl,locations_on_ways=true'], stdout=subprocess.PIPE,
+                               text=True, encoding='utf-8')
+
+        nodes = {}       # id -> (lat, lng), chỉ cho nút được quan hệ dùng tới
+        features = []
+        ways = []
+        relations = []
+        for line in opl.stdout:
+            kind, oid, f = parse_line(line)
+            tags = tags_of(f.get('T'))
+            if kind == 'n':
+                if 'x' not in f or not f['x']:
+                    continue
+                lat, lng = r5(f['y']), r5(f['x'])
+                nodes[oid] = (lat, lng)
+                head = direction(tags)
+                if tags.get('highway') == 'speed_camera':
+                    features.append([SPEED_CAM, lat, lng, head, kmh(tags.get('maxspeed'))])
+                elif tags.get('man_made') == 'surveillance' and tags.get('surveillance:zone') == 'traffic':
+                    features.append([TRAFFIC_CAM, lat, lng, head, None])
+                if 'traffic_sign' in tags:
+                    for k, speed in sign_kinds(tags['traffic_sign'], tags):
+                        features.append([k, lat, lng, head, speed])
+            elif kind == 'w':
+                if not ROADS.match(tags.get('highway', '')):
+                    continue
+                if not any(k in tags for k in WAY_KEYS):
+                    continue
+                limit = kmh(tags.get('maxspeed:motorcar')) or kmh(tags.get('maxspeed'))
+                fwd, bwd = kmh(tags.get('maxspeed:forward')), kmh(tags.get('maxspeed:backward'))
+                no_over = 1 if 'no' in (tags.get('overtaking'), tags.get('overtaking:motorcar')) else 0
+                if not (limit or fwd or bwd or no_over):
+                    continue
+                pts = []
+                for ref in f.get('N', '').split(','):
+                    m = re.fullmatch(r'n-?\d+x(-?[\d.]+)y(-?[\d.]+)', ref)
+                    if m:
+                        pts += [r5(m.group(2)), r5(m.group(1))]
+                if len(pts) >= 4:
+                    ways.append([limit, fwd, bwd, no_over, pts])
+            elif kind == 'r':
+                members = []
+                for m in (f.get('M') or '').split(','):
+                    mm = re.fullmatch(r'([nwr])(-?\d+)@(.*)', m)
+                    if mm:
+                        members.append((mm.group(1), int(mm.group(2)), unescape(mm.group(3))))
+                relations.append((tags, members))
+        if opl.wait() != 0:
+            sys.exit('osmium cat lỗi')
+
+        for tags, members in relations:
+            def node(role):
+                for t, ref, r in members:
+                    if t == 'n' and r == role and ref in nodes:
+                        return nodes[ref]
+                return None
+            if tags.get('type') == 'enforcement':
+                at = node('device')
+                if not at:
+                    continue
+                k = {'traffic_signals': RED_CAM, 'maxspeed': SPEED_CAM}.get(tags.get('enforcement'), TRAFFIC_CAM)
+                features.append([k, at[0], at[1], None, kmh(tags.get('maxspeed'))])
+            elif 'no_u_turn' in (tags.get('restriction'), tags.get('restriction:motorcar')):
+                at = node('via')
+                if at:
+                    features.append([NO_UTURN, at[0], at[1], None, None])
+
+    # Camera ghi cả bằng nút lẫn quan hệ ở cùng chỗ: giữ một.
+    seen = set()
+    unique = []
+    for f in sorted(features, key=lambda f: (f[0], f[1], f[2])):
+        key = (f[0], round(f[1], 4), round(f[2], 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(f)
+
+    date = subprocess.run(['osmium', 'fileinfo', '-g', 'header.option.osmosis_replication_timestamp', pbf],
+                          capture_output=True, text=True).stdout.strip()
+
+    # Chia ô TILE độ: app chỉ giải mã các ô quanh xe, đỡ tốn bộ nhớ trên máy yếu.
+    tiles = {}
+
+    def tile(lat, lng):
+        key = f'{math.floor(lat / TILE)}_{math.floor(lng / TILE)}'
+        return tiles.setdefault(key, {'f': [], 'w': []})
+
+    for f in unique:
+        tile(f[1], f[2])['f'].append(f)
+    for w in sorted(ways, key=lambda w: (w[4][0], w[4][1])):
+        pts = w[4]
+        for key in {f'{math.floor(pts[i] / TILE)}_{math.floor(pts[i + 1] / TILE)}' for i in range(0, len(pts), 2)}:
+            tiles.setdefault(key, {'f': [], 'w': []})['w'].append(w)
+    data = {
+        'v': 2,
+        'date': date,
+        'source': '© OpenStreetMap contributors, ODbL',
+        'tile': TILE,
+        'tiles': {k: json.dumps(v, separators=(',', ':')) for k, v in sorted(tiles.items())},
+    }
+    raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    # mtime=0: cùng dữ liệu thì cùng tệp, để biết tuần này có gì đổi không.
+    with open(out_path, 'wb') as out:
+        out.write(gzip.compress(raw, compresslevel=9, mtime=0))
+    counts = {}
+    for f in unique:
+        counts[f[0]] = counts.get(f[0], 0) + 1
+    print(f'{date}: {len(unique)} biển/camera {counts}, {len(ways)} đoạn đường, {len(tiles)} ô, '
+          f'{len(raw) // 1024} KB, nén {os.path.getsize(out_path) // 1024} KB')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1], sys.argv[2])
