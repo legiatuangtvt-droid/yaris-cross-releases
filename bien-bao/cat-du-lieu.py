@@ -278,7 +278,7 @@ def main(pbf, out_path):
         for key in {f'{math.floor(pts[i] / TILE)}_{math.floor(pts[i + 1] / TILE)}' for i in range(0, len(pts), 2)}:
             tiles.setdefault(key, {'f': [], 'w': []})['w'].append(w)
     data = {
-        'v': 2,
+        'v': 3,
         'date': date,
         'source': '© OpenStreetMap contributors, ODbL',
         'tile': TILE,
