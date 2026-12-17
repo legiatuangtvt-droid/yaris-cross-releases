@@ -7,7 +7,13 @@ Cần osmium-tool. Chỉ dùng thư viện chuẩn của Python.
 Lấy: camera bắn tốc độ (highway=speed_camera, quan hệ enforcement), camera giám sát
 giao thông (man_made=surveillance + surveillance:zone=traffic), biển báo trên nút
 (traffic_sign theo QCVN 41:2019, vd. VN:P.127[60]), đường có maxspeed hoặc cấm vượt,
-luật cấm quay đầu ở nút giao. Không suy đoán giới hạn theo loại đường.
+đèn giao thông, và luật rẽ ở nút giao (type=restriction: cấm rẽ trái/phải, cấm quay
+đầu, cấm đi thẳng, chỉ được đi một hướng) kèm hướng xe đi vào nút và khung giờ nếu
+luật chỉ áp theo giờ. Không suy đoán giới hạn theo loại đường.
+
+Mỗi biển là [loại, vĩ độ, kinh độ, hướng, km/h, giờ, nút giao]: "giờ" là danh sách
+[phút bắt đầu, phút kết thúc] trong ngày hoặc null (cả ngày); "nút giao" là 1 với
+luật rẽ ở nút giao. Bản app cũ chỉ đọc 5 trường đầu và bỏ qua loại lạ.
 
 Dữ liệu © những người đóng góp OpenStreetMap, giấy phép ODbL.
 """
@@ -24,6 +30,12 @@ import tempfile
 # Mã loại, phải khớp lib/core/navigation/road_features.dart (_kinds).
 SPEED_CAM, RED_CAM, TRAFFIC_CAM = 'sc', 'rc', 'tc'
 MAX_SIGN, NO_OVERTAKE, NO_UTURN, NO_LEFT, NO_RIGHT, NO_ENTRY = 'ms', 'no', 'nu', 'nl', 'nr', 'ne'
+NO_STRAIGHT, ONLY_STRAIGHT, ONLY_LEFT, ONLY_RIGHT, SIGNALS = 'ns', 'os', 'ol', 'or', 'tl'
+TURNS = {
+    'no_left_turn': NO_LEFT, 'no_right_turn': NO_RIGHT, 'no_u_turn': NO_UTURN,
+    'no_straight_on': NO_STRAIGHT, 'only_straight_on': ONLY_STRAIGHT,
+    'only_left_turn': ONLY_LEFT, 'only_right_turn': ONLY_RIGHT,
+}
 
 FILTERS = [
     'n/highway=speed_camera',
@@ -31,7 +43,8 @@ FILTERS = [
     'n/traffic_sign',
     'r/type=enforcement',
     'w/highway',
-    'r/restriction,restriction:motorcar=no_u_turn',
+    'n/highway=traffic_signals',
+    'r/type=restriction',
 ]
 WAY_KEYS = ('maxspeed', 'maxspeed:motorcar', 'maxspeed:forward', 'maxspeed:backward',
             'overtaking', 'overtaking:motorcar')
@@ -92,6 +105,43 @@ def sign_kinds(value, tags):
     return out
 
 
+def bearing(a, b):
+    """Hướng từ a tới b, độ (0 là Bắc)."""
+    la1, la2 = math.radians(a[0]), math.radians(b[0])
+    dl = math.radians(b[1] - a[1])
+    y = math.sin(dl) * math.cos(la2)
+    x = math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(dl)
+    return round(math.degrees(math.atan2(y, x))) % 360
+
+
+def turn_rule(tags):
+    """(loại, khung giờ) của một luật rẽ cho ô tô, hoặc None.
+
+    restriction=no_left_turn, restriction:motorcar=..., hoặc chỉ theo giờ:
+    restriction:conditional=no_left_turn @ (06:00-08:00,16:00-18:00). Thứ trong tuần
+    (Mo-Fr...) không đọc: coi như mọi ngày.
+    """
+    if 'motorcar' in (tags.get('except') or '') or 'motor_vehicle' in (tags.get('except') or ''):
+        return None
+    for key in ('restriction:motorcar', 'restriction', 'restriction:motorcar:conditional',
+                'restriction:conditional'):
+        value = tags.get(key)
+        if not value:
+            continue
+        kind_text, _, cond = value.partition('@')
+        kind = TURNS.get(kind_text.strip())
+        if not kind:
+            continue
+        hours = None
+        if cond or key.endswith('conditional'):
+            hours = [[int(a) * 60 + int(b), int(c) * 60 + int(d)]
+                     for a, b, c, d in re.findall(r'(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})', cond)]
+            if not hours:
+                continue
+        return kind, hours
+    return None
+
+
 def parse_line(line):
     fields = {}
     parts = line.rstrip('\n').split(' ')
@@ -116,6 +166,7 @@ def main(pbf, out_path):
                                text=True, encoding='utf-8')
 
         nodes = {}       # id -> (lat, lng), chỉ cho nút được quan hệ dùng tới
+        ends = {}        # đường -> (nút đầu, điểm đầu, điểm thứ hai, điểm kề cuối, điểm cuối, nút cuối)
         features = []
         ways = []
         relations = []
@@ -135,9 +186,18 @@ def main(pbf, out_path):
                 if 'traffic_sign' in tags:
                     for k, speed in sign_kinds(tags['traffic_sign'], tags):
                         features.append([k, lat, lng, head, speed])
+                if tags.get('highway') == 'traffic_signals':
+                    features.append([SIGNALS, lat, lng, None, None])
             elif kind == 'w':
                 if not ROADS.match(tags.get('highway', '')):
                     continue
+                refs = []
+                for ref in f.get('N', '').split(','):
+                    m = re.fullmatch(r'n(-?\d+)x(-?[\d.]+)y(-?[\d.]+)', ref)
+                    if m:
+                        refs.append((int(m.group(1)), (float(m.group(3)), float(m.group(2)))))
+                if len(refs) >= 2:
+                    ends[oid] = (refs[0][0], refs[0][1], refs[1][1], refs[-2][1], refs[-1][1], refs[-1][0])
                 if not any(k in tags for k in WAY_KEYS):
                     continue
                 limit = kmh(tags.get('maxspeed:motorcar')) or kmh(tags.get('maxspeed'))
@@ -174,16 +234,28 @@ def main(pbf, out_path):
                     continue
                 k = {'traffic_signals': RED_CAM, 'maxspeed': SPEED_CAM}.get(tags.get('enforcement'), TRAFFIC_CAM)
                 features.append([k, at[0], at[1], None, kmh(tags.get('maxspeed'))])
-            elif 'no_u_turn' in (tags.get('restriction'), tags.get('restriction:motorcar')):
-                at = node('via')
-                if at:
-                    features.append([NO_UTURN, at[0], at[1], None, None])
+            elif tags.get('type') == 'restriction':
+                rule = turn_rule(tags)
+                via = next((ref for t, ref, r in members if t == 'n' and r == 'via'), None)
+                frm = next((ref for t, ref, r in members if t == 'w' and r == 'from'), None)
+                if not rule or via not in nodes or frm not in ends:
+                    continue
+                first_id, first, second, before_last, last, last_id = ends[frm]
+                # Hướng xe đi vào nút: dọc đường "from" về phía nút.
+                if via == last_id:
+                    head = bearing(before_last, last)
+                elif via == first_id:
+                    head = bearing(second, first)
+                else:
+                    continue
+                at = nodes[via]
+                features.append([rule[0], at[0], at[1], head, None, rule[1], 1])
 
     # Camera ghi cả bằng nút lẫn quan hệ ở cùng chỗ: giữ một.
     seen = set()
     unique = []
-    for f in sorted(features, key=lambda f: (f[0], f[1], f[2])):
-        key = (f[0], round(f[1], 4), round(f[2], 4))
+    for f in sorted(features, key=lambda f: (f[0], f[1], f[2], f[3] if f[3] is not None else -1)):
+        key = (f[0], round(f[1], 4), round(f[2], 4), f[3] if len(f) > 6 else None)
         if key in seen:
             continue
         seen.add(key)
