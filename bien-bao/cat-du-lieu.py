@@ -6,7 +6,7 @@ Cần osmium-tool. Chỉ dùng thư viện chuẩn của Python.
 
 Lấy: camera bắn tốc độ (highway=speed_camera, quan hệ enforcement), camera giám sát
 giao thông (man_made=surveillance + surveillance:zone=traffic), biển báo trên nút
-(traffic_sign theo QCVN 41:2019, vd. VN:P.127[60]), đường có maxspeed hoặc cấm vượt,
+(traffic_sign theo QCVN 41:2024, cùng số hiệu bản 2019, vd. VN:P.127[60]), đường có maxspeed hoặc cấm vượt,
 đèn giao thông, và luật rẽ ở nút giao (type=restriction: cấm rẽ trái/phải, cấm quay
 đầu, cấm đi thẳng, chỉ được đi một hướng) kèm hướng xe đi vào nút và khung giờ nếu
 luật chỉ áp theo giờ. Không suy đoán giới hạn theo loại đường.
@@ -31,6 +31,7 @@ import tempfile
 SPEED_CAM, RED_CAM, TRAFFIC_CAM = 'sc', 'rc', 'tc'
 MAX_SIGN, NO_OVERTAKE, NO_UTURN, NO_LEFT, NO_RIGHT, NO_ENTRY = 'ms', 'no', 'nu', 'nl', 'nr', 'ne'
 NO_STRAIGHT, ONLY_STRAIGHT, ONLY_LEFT, ONLY_RIGHT, SIGNALS = 'ns', 'os', 'ol', 'or', 'tl'
+NO_CARS = 'nc'
 TURNS = {
     'no_left_turn': NO_LEFT, 'no_right_turn': NO_RIGHT, 'no_u_turn': NO_UTURN,
     'no_straight_on': NO_STRAIGHT, 'only_straight_on': ONLY_STRAIGHT,
@@ -83,25 +84,51 @@ def direction(tags):
                 'W': 270, 'NW': 315}.get(d.upper())
 
 
+# Mã biển cấm theo QCVN 41:2024/BGTVT (Điều 26, đối chiếu 18/12/2026), giữ nguyên
+# số hiệu của bản 2019. Chỉ biển áp cho ô tô con; biển chỉ cấm xe tải, xe máy... bỏ qua.
+SIGN_CODES = {
+    'P.101': [NO_CARS],                  # Đường cấm
+    'P.102': [NO_ENTRY],                 # Cấm đi ngược chiều
+    'P.103A': [NO_CARS],                 # Cấm xe ô tô
+    'P.103B': [NO_LEFT],                 # Cấm xe ô tô rẽ trái
+    'P.103C': [NO_RIGHT],                # Cấm xe ô tô rẽ phải
+    'P.123A': [NO_LEFT],
+    'P.123B': [NO_RIGHT],
+    'P.124A': [NO_UTURN],                # Cấm quay đầu xe
+    'P.124B': [NO_UTURN],                # Cấm ô tô quay đầu xe
+    'P.124C': [NO_LEFT, NO_UTURN],       # Cấm rẽ trái và quay đầu xe
+    'P.124D': [NO_RIGHT, NO_UTURN],
+    'P.124E': [NO_LEFT, NO_UTURN],       # Cấm ô tô rẽ trái và quay đầu xe
+    'P.124F': [NO_RIGHT, NO_UTURN],
+    'P.125': [NO_OVERTAKE],
+    'P.136': [NO_STRAIGHT],              # Cấm đi thẳng
+    'P.137': [NO_LEFT, NO_RIGHT],        # Cấm rẽ trái, rẽ phải
+    'P.138': [NO_STRAIGHT, NO_LEFT],
+    'P.139': [NO_STRAIGHT, NO_RIGHT],
+}
+
+
 def sign_kinds(value, tags):
     out = []
     for part in re.split('[;,]', value):
-        v = part.upper()
+        v = part.upper().replace(' ', '')
+        # Biển "hết..." (DP.127, DP.133...) không phải biển cấm.
+        if re.search(r'(^|[^A-Z])DP\.', v):
+            continue
         n = re.search(r'\[(\d{2,3})\]', part)
         speed = int(n.group(1)) if n else kmh(tags.get('maxspeed'))
-        if 'P.127' in v or 'MAXSPEED' in v:
+        m = re.search(r'P\.(\d{3})([A-H]?)', v)
+        code = f'P.{m.group(1)}{m.group(2)}' if m else ''
+        # P.127a là tốc độ tối đa ban đêm: không lấy làm giới hạn cả ngày.
+        if code in ('P.127', 'P.127B', 'P.127C') or (not m and 'MAXSPEED' in v):
             if speed:
                 out.append((MAX_SIGN, speed))
-        elif 'P.125' in v or 'OVERTAKING' in v:
+        elif code in SIGN_CODES:
+            out += [(k, None) for k in SIGN_CODES[code]]
+        elif not m and 'OVERTAKING' in v:
             out.append((NO_OVERTAKE, None))
-        elif 'P.124A' in v or 'P.124C' in v or 'U_TURN' in v:
+        elif not m and 'U_TURN' in v:
             out.append((NO_UTURN, None))
-        elif 'P.123A' in v:
-            out.append((NO_LEFT, None))
-        elif 'P.123B' in v:
-            out.append((NO_RIGHT, None))
-        elif 'P.102' in v:
-            out.append((NO_ENTRY, None))
     return out
 
 
